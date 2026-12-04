@@ -18,16 +18,21 @@ HEAD = ['Booking ID', 'Submitted', 'Name', 'Brand Name', 'Brand Items', 'Booked 
         'Booking Date', 'Contact', 'Stall Price', 'Discount %', 'Payable', 'Paid', 'Balance',
         'Payment Status', 'Logo', 'Receipt', 'Checks', 'Receipt Verified?']
 
-KEYS = [
-    ('name', r'^name$'),
-    ('brand', r'^brand\s*name$'),
-    ('items', r'^brand\s*items?$'),
-    ('event', r'^booked\s*for$'),
-    ('paid', r'^paid(\s*amount)?$'),
-    ('discount', r'^(offered\s*)?discount(\s*%)?$'),
-    ('date', r'^booking\s*date$'),
-    ('contact', r'^(contact|phone|mobile)(\s*(no\.?|number))?$'),
-]
+LABELS = {
+    'name': [r'vendor\s*name', r'owner\s*name', r'name'],
+    'brand': [r'brand\s*name', r'business\s*name', r'shop\s*name', r'company\s*name', r'brand'],
+    'items': [r'brand\s*items?', r'items?', r'products?'],
+    'event': [r'booked\s*for', r'booking\s*for', r'event'],
+    'paid': [r'paid\s*amount', r'amount\s*paid', r'paid'],
+    'discount': [r'offered\s*discount\s*%?', r'discount\s*percent(?:age)?', r'discount\s*%?'],
+    'date': [r'booking\s*date', r'date'],
+    'contact': [r'(?:contact|phone|mobile|whatsapp)\s*(?:no\.?|number)?'],
+}
+LABEL_RE = re.compile(
+    r'(?<![A-Za-z])(?:' + '|'.join(f'(?P<{k}>' + '|'.join(v) + ')' for k, v in LABELS.items()) + r')\s*[:=]\s*',
+    re.I)
+TITLES = {'name': 'Name', 'brand': 'Brand Name', 'items': 'Brand Items', 'event': 'Booked for',
+          'paid': 'Paid Amount', 'discount': 'Offered Discount %', 'date': 'Booking date', 'contact': 'Contact'}
 
 st.set_page_config(page_title="Stall Booking", page_icon=None, layout="centered")
 
@@ -111,16 +116,20 @@ def num(s):
 
 
 def analyse(text):
-    raw, cur = {}, None
-    for line in text.replace('*', '').splitlines():
-        m = re.match(r'^\s*([^:]{2,30}?)\s*:\s*(.*)$', line)
-        key = next((k for k, p in KEYS if m and re.match(p, m.group(1).strip(), re.I)), None)
-        if key:
-            cur, raw[key] = key, m.group(2).strip()
-        elif cur and line.strip():
-            raw[cur] += ' ' + line.strip()
+    clean = text.replace('*', '').replace('\uff1a', ':')
+    found = list(LABEL_RE.finditer(clean))
+    raw, dups = {}, []
+    for i, m in enumerate(found):
+        end = found[i + 1].start() if i + 1 < len(found) else len(clean)
+        val = re.sub(r'\s+', ' ', clean[m.end():end]).strip(' ,;|')
+        if m.lastgroup in raw:
+            dups.append(m.lastgroup)
+        else:
+            raw[m.lastgroup] = val
 
     errors, warnings, f = [], [], {}
+    for k in dict.fromkeys(dups):
+        errors.append(f'{TITLES[k]} appears more than once')
     f['name'], f['brand'], f['items'] = (raw.get(k, '').strip() for k in ('name', 'brand', 'items'))
     for k, label in (('name', 'Name'), ('brand', 'Brand Name'), ('items', 'Brand Items')):
         if not f[k]:
@@ -290,6 +299,7 @@ if 'done' in st.session_state:
     st.success(f"Saved as {st.session_state.pop('done')}")
 
 n = st.session_state.setdefault("n", 0)
+st.caption("The details can be in any order. Each one needs its label, like Name: or Contact:")
 text = st.text_area("Booking details", key=f"raw{n}", height=220,
                     placeholder="Name:\nBrand Name:\nBrand Items:\nBooked for: Jacranda / AMBLEM / December Dastan\n"
                                 "Paid Amount:\nOffered Discount %:\nBooking date:\nContact:")
