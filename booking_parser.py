@@ -30,6 +30,9 @@ FIELD_KEYS = {
     "brand items": "items", "items": "items",
     "booked for": "events", "booked": "events", "event": "events", "events": "events",
     "paid amount": "paid", "paid": "paid", "amount": "paid",
+    "remaining amount": "remaining", "remaining": "remaining", "remaining balance": "remaining",
+    "balance": "remaining", "balance amount": "remaining", "pending amount": "remaining",
+    "pending": "remaining", "due amount": "remaining", "due": "remaining", "amount remaining": "remaining",
     # discount lines are still recognised (so they cause no warning) but are ignored
     "offered discount": "ignored", "offered discount %": "ignored", "discount": "ignored",
     "booking date": "date", "date": "date",
@@ -220,6 +223,7 @@ def parse_text(raw: str):
         errors.append("No valid event found in 'Booked for'.")
 
     for key, fn, label in (("paid", parse_amount, "Paid Amount"),
+                           ("remaining", parse_amount, "Remaining Amount"),
                            ("date", parse_date, "Booking date"),
                            ("days", parse_days, "Booking days"),
                            ("category", parse_category, "Stall category")):
@@ -227,10 +231,14 @@ def parse_text(raw: str):
             errors.append(f"{label} is missing.")
             data[key] = None
             continue
+        if key == "remaining" and re.sub(r"[^a-z ]", "", fields[key].lower()).strip() in (
+                "nil", "none", "no", "zero", "nothing", "cleared", "full paid", "fully paid", "paid in full"):
+            data[key] = 0                       # written in words instead of 0
+            continue
         try:
             data[key] = fn(fields[key])
         except ValueError as e:
-            errors.append(str(e))
+            errors.append(str(e).replace("paid amount", "remaining amount") if key == "remaining" else str(e))
             data[key] = None
 
     data["method"] = parse_method(fields.get("method", ""))

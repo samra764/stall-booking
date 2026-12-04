@@ -99,8 +99,8 @@ HEADERS = ["Booking ID", "Saved At", "Name", "Brand Name", "Brand Items",
            "Booked For (All Events)", "This Event", "Paid Amount (This Event)",
            "Total Paid (Whole Booking)", "Booking Date",
            "Contact", "Logo", "Payment Receipt", "Payment Method", "Received By",
-           "Other IDs of This Booking", "Booking Days", "Stall Category"]
-LAST_COL = "R"      # 18 columns: A..R
+           "Other IDs of This Booking", "Booking Days", "Stall Category", "Remaining Amount (Whole Booking)"]
+LAST_COL = "S"      # 19 columns: A..S
 EVENT_CODES = {"Jacranda": "JAC", "AMBLEM": "AMB", "Qawali Night": "QWL", "ARID University": "ARD", "December Dastan": "DEC"}
 COL_BRAND, COL_CONTACT = HEADERS.index("Brand Name"), HEADERS.index("Contact")   # 0-based
 
@@ -129,7 +129,7 @@ def fmt_rs(x):
     return f"Rs {x:,.0f}" if x.is_integer() else f"Rs {x:,.2f}"
 
 
-def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_by, booking_date, days=None, category=None):
+def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_by, booking_date, days=None, category=None, remaining=None):
     """Each row: (label, [lines shown on the picture], single-line text for copy/paste)."""
     rows = [("Stall", [brand], brand),
             ("Stall booked by", [booked_by], booked_by),
@@ -143,7 +143,10 @@ def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_
             text += " (" + ", ".join(f"{e} {fmt_rs(amounts[e])}" for e in events) + ")"
     else:
         lines, text = ["Rs 0 (no payment yet)"], "Rs 0 (no payment yet)"
-    rows += [("Paid amount", lines, text), ("Payment method", [method], method)]
+    rows.append(("Paid amount", lines, text))
+    if remaining is not None:
+        rows.append(("Remaining amount", [fmt_rs(remaining)], fmt_rs(remaining)))
+    rows.append(("Payment method", [method], method))
     if received_by:
         rows.append(("Received by", [received_by], received_by))
     rows.append(("Date of booking", [booking_date], booking_date))
@@ -343,7 +346,7 @@ def fix_heading_case(ws, first, canonical):
         ws.update(range_name=f"A1:{chr(64 + len(canon))}1", values=[canon])
         return canon
     return first
-SCHEMA_VERSION = "2026-12-04-stall-category"   # bump when the sheet layout changes
+SCHEMA_VERSION = "2026-12-04-remaining-amount"   # bump when the sheet layout changes
 EXPENSE_HEADERS = ["Expense ID", "Date", "What it was for", "Amount (Rs)", "Taken By", "Receipt Photo"]
 
 
@@ -572,7 +575,7 @@ def save_uploads(booking_id, logo, receipt):
 # ----------------------------------------------------------------------------
 def defaults():
     return {"f_name": "", "f_brand": "", "f_items": "", "f_events": [],
-            "f_paid": 0.0,
+            "f_paid": 0.0, "f_remaining": 0.0,
             "f_date": datetime.now(TZ).date(), "f_contact": "",
             "f_method": None, "f_received": "", "f_days": None, "f_category": None,
             "parse_errors": [], "parse_warnings": [], "parsed": False}
@@ -592,6 +595,7 @@ def do_parse():
     st.session_state.f_items = data["items"]
     st.session_state.f_events = data["events"]
     st.session_state.f_paid = float(data["paid"] or 0)
+    st.session_state.f_remaining = float(data["remaining"] or 0)
     if data["date"]:
         st.session_state.f_date = data["date"]
     st.session_state.f_contact = data["contact"]
@@ -698,7 +702,7 @@ with tab_new:
     st.subheader("Step 1 - Paste the booking details")
     st.text_area("Booking text", key="raw_text", height=230,
                  placeholder="Name:\nBrand Name:\nBrand Items:\nBooked for: Jacranda, AMBLEM, December Dastan\n"
-                             "Paid Amount:\nBooking date:\nContact:\nDays: 1, 2 or 3\nStall category: Standard or Premium")
+                             "Paid Amount:\nRemaining Amount:\nBooking date:\nContact:\nDays: 1, 2 or 3\nStall category: Standard or Premium")
     st.button("🔍 Read details", on_click=do_parse, type="primary",
               disabled=not st.session_state.raw_text.strip())
 
@@ -729,6 +733,8 @@ with tab_new:
         with c2:
             st.number_input("Paid Amount (PKR, whole booking)", min_value=0.0,
                             step=500.0, key="f_paid")
+            st.number_input("Remaining Amount (PKR, whole booking)", min_value=0.0,
+                            step=500.0, key="f_remaining")
             st.date_input("Booking date", key="f_date", format="DD/MM/YYYY")
             st.text_input("Contact", key="f_contact")
             st.radio("Booking days (how many days)", DAY_OPTIONS, index=None, key="f_days",
@@ -859,7 +865,8 @@ with tab_new:
                                    st.session_state.f_contact.strip(),
                                    logo_ref, receipt_ref, method,
                                    st.session_state.f_received.strip() if method != "No payment yet" else "",
-                                   others, int(st.session_state.f_days), st.session_state.f_category]
+                                   others, int(st.session_state.f_days), st.session_state.f_category,
+                                   clean_num(st.session_state.f_remaining)]
                             sheets[ev].append_row(row, value_input_option="RAW")
                             saved_to.append(ev)
                     except Exception as e:  # noqa
@@ -873,7 +880,7 @@ with tab_new:
                 brand_clean, st.session_state.f_name.strip(), events, ids, amounts, paid, method,
                 st.session_state.f_received.strip() if method != "No payment yet" else "",
                 st.session_state.f_date.strftime("%d-%b-%Y"), int(st.session_state.f_days),
-                st.session_state.f_category)
+                st.session_state.f_category, float(st.session_state.f_remaining))
             st.cache_data.clear()
             st.session_state.last_saved = {"msg": msg, "copy": receipt_text(rows_for_receipt),
                                            "png": make_receipt_png(rows_for_receipt),
@@ -886,6 +893,40 @@ with tab_view:
     if st.button("🔄 Refresh"):
         st.cache_data.clear()
         st.rerun()
+    # ---- pending payments (a booking that covers several events is counted once) ----
+    def _to_num(x):
+        try:
+            return float(str(x).replace(",", ""))
+        except ValueError:
+            return 0.0
+    pending, seen_bookings = [], set()
+    for _ev in EVENTS:
+        _vals = read_all(sheets[_ev], _ev)
+        if len(_vals) < 2 or "Remaining Amount (Whole Booking)" not in _vals[0]:
+            continue
+        _h = _vals[0]
+        for _r in _vals[1:]:
+            _r = _r + [""] * (len(_h) - len(_r))
+            _d = dict(zip(_h, _r))
+            _ids = {_d["Booking ID"]} | set(re.findall(r"[A-Z]{3}-\d+", _d.get("Other IDs of This Booking", "")))
+            _key = frozenset(_ids)
+            if _key in seen_bookings:
+                continue
+            seen_bookings.add(_key)
+            _rem = _to_num(_d["Remaining Amount (Whole Booking)"])
+            if _rem > 0:
+                pending.append({"Booking ID(s)": ", ".join(sorted(_ids)), "Brand": _d["Brand Name"],
+                                "Name": _d["Name"], "Contact": _d["Contact"],
+                                "Paid so far (Rs)": _to_num(_d["Total Paid (Whole Booking)"]),
+                                "Remaining (Rs)": _rem})
+    pm1, pm2 = st.columns(2)
+    pm1.metric("Bookings with pending payment", len(pending))
+    pm2.metric("Total pending (Rs)", f"{sum(p['Remaining (Rs)'] for p in pending):,.0f}")
+    if pending:
+        with st.expander("Who still has to pay"):
+            st.dataframe(pd.DataFrame(pending).sort_values("Remaining (Rs)", ascending=False),
+                         hide_index=True)
+
     ev_tabs = st.tabs(EVENTS)
     for ev, t in zip(EVENTS, ev_tabs):
         with t:
@@ -983,6 +1024,9 @@ with tab_search:
                     return 0.0
             total = sum(_num(d.get("Paid Amount (This Event)", "")) for d in g)
             st.metric("Total paid (all events)", f"Rs {total:,.0f}")
+            _rem_txt = str(g[0].get("Remaining Amount (Whole Booking)", "")).strip()
+            if _rem_txt:
+                st.metric("Remaining amount (whole booking)", f"Rs {_num(_rem_txt):,.0f}")
             for label in ("Logo", "Payment Receipt"):
                 seen = []
                 for d in g:
@@ -1117,7 +1161,8 @@ ID_RE = re.compile(r"[A-Z]{3}-\d+")
 NO_REF = ("", "No payment yet", "Cash - no receipt photo", "No receipt photo", "No logo")
 COL = {h: i for i, h in enumerate(HEADERS)}                     # heading -> column position
 SHARED_FIELDS = ["Name", "Brand Name", "Brand Items", "Booking Date", "Contact", "Logo",
-                 "Payment Receipt", "Payment Method", "Received By", "Booking Days", "Stall Category"]
+                 "Payment Receipt", "Payment Method", "Received By", "Booking Days", "Stall Category",
+                 "Remaining Amount (Whole Booking)"]
 
 
 def has_ref(ref):
@@ -1186,6 +1231,7 @@ def render_booking_editor(g):
     cur_method = first[COL["Payment Method"]]
     cur_days = first[COL["Booking Days"]].strip()
     cur_cat = first[COL["Stall Category"]].strip()
+    cur_rem = first[COL["Remaining Amount (Whole Booking)"]].strip()
     days_idx = DAY_OPTIONS.index(int(cur_days)) if cur_days.isdigit() and int(cur_days) in DAY_OPTIONS else None
 
     with st.form(f"edit_booking_{sig}"):
@@ -1208,6 +1254,8 @@ def render_booking_editor(g):
                 rid = d["Booking ID"]
                 amounts[rid] = st.number_input(f"{d['_event']} ({rid})", min_value=0.0, step=500.0,
                                                value=float(_amount(snap[rid][COL["Paid Amount (This Event)"]])))
+        rem_val = st.number_input("Remaining amount (whole booking, Rs)", min_value=0.0, step=500.0,
+                                  value=float(_amount(cur_rem)))
         new_logo = st.file_uploader("Add or replace the logo (optional) - saved as PNG",
                                     type=["png", "jpg", "jpeg", "webp"])
         new_receipt = st.file_uploader("Add or replace the payment receipt (optional) - saved as PNG",
@@ -1258,6 +1306,8 @@ def render_booking_editor(g):
         row[COL["Received By"]] = "" if method == "No payment yet" else received
         row[COL["Booking Days"]] = "" if days is None else days
         row[COL["Stall Category"]] = "" if category is None else category
+        # old bookings have no remaining amount: keep the cell empty unless a value is entered
+        row[COL["Remaining Amount (Whole Booking)"]] = "" if (cur_rem == "" and rem_val == 0) else clean_num(rem_val)
         newrows[rid] = row
 
     with save_lock():
