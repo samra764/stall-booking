@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from google.oauth2.credentials import Credentials as UserCredentials
 from google.oauth2.service_account import Credentials
 
-from booking_parser import (DAY_OPTIONS, EVENTS, PAYMENT_METHODS, normalize_contact, parse_date,
+from booking_parser import (CATEGORY_OPTIONS, DAY_OPTIONS, EVENTS, PAYMENT_METHODS, normalize_contact, parse_date,
                             parse_text, split_amount)
 
 # ----------------------------------------------------------------------------
@@ -99,8 +99,8 @@ HEADERS = ["Booking ID", "Saved At", "Name", "Brand Name", "Brand Items",
            "Booked For (All Events)", "This Event", "Paid Amount (This Event)",
            "Total Paid (Whole Booking)", "Booking Date",
            "Contact", "Logo", "Payment Receipt", "Payment Method", "Received By",
-           "Other IDs of This Booking", "Booking Days"]
-LAST_COL = "Q"      # 17 columns: A..Q
+           "Other IDs of This Booking", "Booking Days", "Stall Category"]
+LAST_COL = "R"      # 18 columns: A..R
 EVENT_CODES = {"Jacranda": "JAC", "AMBLEM": "AMB", "Qawali Night": "QWL", "ARID University": "ARD", "December Dastan": "DEC"}
 COL_BRAND, COL_CONTACT = HEADERS.index("Brand Name"), HEADERS.index("Contact")   # 0-based
 
@@ -129,7 +129,7 @@ def fmt_rs(x):
     return f"Rs {x:,.0f}" if x.is_integer() else f"Rs {x:,.2f}"
 
 
-def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_by, booking_date, days=None):
+def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_by, booking_date, days=None, category=None):
     """Each row: (label, [lines shown on the picture], single-line text for copy/paste)."""
     rows = [("Stall", [brand], brand),
             ("Stall booked by", [booked_by], booked_by),
@@ -150,6 +150,8 @@ def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_
     if days:
         d_txt = f"{days} day" + ("s" if days > 1 else "")
         rows.append(("Booked for", [d_txt], d_txt))
+    if category:
+        rows.append(("Stall category", [category], category))
     return rows
 
 
@@ -341,7 +343,7 @@ def fix_heading_case(ws, first, canonical):
         ws.update(range_name=f"A1:{chr(64 + len(canon))}1", values=[canon])
         return canon
     return first
-SCHEMA_VERSION = "2026-12-04-booking-days"   # bump when the sheet layout changes
+SCHEMA_VERSION = "2026-12-04-stall-category"   # bump when the sheet layout changes
 EXPENSE_HEADERS = ["Expense ID", "Date", "What it was for", "Amount (Rs)", "Taken By", "Receipt Photo"]
 
 
@@ -572,7 +574,7 @@ def defaults():
     return {"f_name": "", "f_brand": "", "f_items": "", "f_events": [],
             "f_paid": 0.0,
             "f_date": datetime.now(TZ).date(), "f_contact": "",
-            "f_method": None, "f_received": "", "f_days": None,
+            "f_method": None, "f_received": "", "f_days": None, "f_category": None,
             "parse_errors": [], "parse_warnings": [], "parsed": False}
 
 
@@ -596,6 +598,7 @@ def do_parse():
     st.session_state.f_method = data["method"]
     st.session_state.f_received = data["received_by"]
     st.session_state.f_days = data["days"]
+    st.session_state.f_category = data["category"]
     st.session_state.parse_errors = errs
     st.session_state.parse_warnings = warns
     st.session_state.parsed = True
@@ -695,7 +698,7 @@ with tab_new:
     st.subheader("Step 1 - Paste the booking details")
     st.text_area("Booking text", key="raw_text", height=230,
                  placeholder="Name:\nBrand Name:\nBrand Items:\nBooked for: Jacranda, AMBLEM, December Dastan\n"
-                             "Paid Amount:\nBooking date:\nContact:\nDays: 1, 2 or 3")
+                             "Paid Amount:\nBooking date:\nContact:\nDays: 1, 2 or 3\nStall category: Standard or Premium")
     st.button("🔍 Read details", on_click=do_parse, type="primary",
               disabled=not st.session_state.raw_text.strip())
 
@@ -730,6 +733,7 @@ with tab_new:
             st.text_input("Contact", key="f_contact")
             st.radio("Booking days (how many days)", DAY_OPTIONS, index=None, key="f_days",
                      horizontal=True, format_func=lambda d: f"{d} day" + ("s" if d > 1 else ""))
+            st.radio("Stall category", CATEGORY_OPTIONS, index=None, key="f_category", horizontal=True)
 
         events = st.session_state.f_events
         paid = float(st.session_state.f_paid)
@@ -793,6 +797,8 @@ with tab_new:
             problems.append("Select at least one event.")
         if st.session_state.f_days is None:
             problems.append("Choose how many days the stall is booked for (1, 2 or 3).")
+        if st.session_state.f_category is None:
+            problems.append("Choose the stall category (Standard or Premium).")
         if method is None:
             problems.append("Choose how the payment was made.")
         elif method == "No payment yet":
@@ -853,7 +859,7 @@ with tab_new:
                                    st.session_state.f_contact.strip(),
                                    logo_ref, receipt_ref, method,
                                    st.session_state.f_received.strip() if method != "No payment yet" else "",
-                                   others, int(st.session_state.f_days)]
+                                   others, int(st.session_state.f_days), st.session_state.f_category]
                             sheets[ev].append_row(row, value_input_option="RAW")
                             saved_to.append(ev)
                     except Exception as e:  # noqa
@@ -866,7 +872,8 @@ with tab_new:
             rows_for_receipt = receipt_rows(
                 brand_clean, st.session_state.f_name.strip(), events, ids, amounts, paid, method,
                 st.session_state.f_received.strip() if method != "No payment yet" else "",
-                st.session_state.f_date.strftime("%d-%b-%Y"), int(st.session_state.f_days))
+                st.session_state.f_date.strftime("%d-%b-%Y"), int(st.session_state.f_days),
+                st.session_state.f_category)
             st.cache_data.clear()
             st.session_state.last_saved = {"msg": msg, "copy": receipt_text(rows_for_receipt),
                                            "png": make_receipt_png(rows_for_receipt),
@@ -1110,7 +1117,7 @@ ID_RE = re.compile(r"[A-Z]{3}-\d+")
 NO_REF = ("", "No payment yet", "Cash - no receipt photo", "No receipt photo", "No logo")
 COL = {h: i for i, h in enumerate(HEADERS)}                     # heading -> column position
 SHARED_FIELDS = ["Name", "Brand Name", "Brand Items", "Booking Date", "Contact", "Logo",
-                 "Payment Receipt", "Payment Method", "Received By", "Booking Days"]
+                 "Payment Receipt", "Payment Method", "Received By", "Booking Days", "Stall Category"]
 
 
 def has_ref(ref):
@@ -1178,6 +1185,7 @@ def render_booking_editor(g):
         cur_date = datetime.now(TZ).date()
     cur_method = first[COL["Payment Method"]]
     cur_days = first[COL["Booking Days"]].strip()
+    cur_cat = first[COL["Stall Category"]].strip()
     days_idx = DAY_OPTIONS.index(int(cur_days)) if cur_days.isdigit() and int(cur_days) in DAY_OPTIONS else None
 
     with st.form(f"edit_booking_{sig}"):
@@ -1191,6 +1199,8 @@ def render_booking_editor(g):
         received = st.text_input("Received by", value=first[COL["Received By"]])
         days = st.radio("Booking days (how many days)", DAY_OPTIONS, horizontal=True, index=days_idx,
                         format_func=lambda d: f"{d} day" + ("s" if d > 1 else ""))
+        category = st.radio("Stall category", CATEGORY_OPTIONS, horizontal=True,
+                            index=CATEGORY_OPTIONS.index(cur_cat) if cur_cat in CATEGORY_OPTIONS else None)
         st.markdown("**Paid amount for each event (Rs)**")
         amounts = {}
         for c, d in zip(st.columns(len(g)), g):
@@ -1247,6 +1257,7 @@ def render_booking_editor(g):
         row[COL["Payment Method"]] = method
         row[COL["Received By"]] = "" if method == "No payment yet" else received
         row[COL["Booking Days"]] = "" if days is None else days
+        row[COL["Stall Category"]] = "" if category is None else category
         newrows[rid] = row
 
     with save_lock():

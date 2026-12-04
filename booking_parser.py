@@ -36,12 +36,15 @@ FIELD_KEYS = {
     "days": "days", "no of days": "days", "number of days": "days", "booking days": "days",
     "days booked": "days", "booked days": "days", "stall days": "days", "how many days": "days",
     "duration": "days", "for days": "days",
+    "stall category": "category", "category": "category", "stall type": "category",
+    "stall class": "category", "stall kind": "category",
     "contact": "contact", "phone": "contact", "contact number": "contact",
     "payment method": "method", "payment mode": "method", "payment type": "method",
     "payment": "method", "paid via": "method", "paid by": "method",
     "received by": "received", "collected by": "received",
 }
 
+CATEGORY_OPTIONS = ["Standard", "Premium"]
 DAY_OPTIONS = [1, 2, 3]      # how many days a stall can be booked for (change here if needed)
 PAYMENT_METHODS = ["Bank transfer", "JazzCash / Easypaisa", "Cash", "Cheque", "No payment yet"]
 
@@ -122,6 +125,19 @@ def parse_amount(text: str):
     mult = {"k": 1_000, "lac": 100_000, "lakh": 100_000, "lacs": 100_000, "lakhs": 100_000}
     val *= mult.get(m.group(2), 1)
     return int(val) if val == int(val) else round(val, 2)
+
+
+def parse_category(text: str) -> str:
+    t = re.sub(r"[^a-z ]", "", text.lower()).strip()
+    aliases = {"std": "Standard", "standard": "Standard", "regular": "Standard", "normal": "Standard",
+               "basic": "Standard", "prem": "Premium", "premium": "Premium", "vip": "Premium",
+               "deluxe": "Premium"}
+    if t in aliases:
+        return aliases[t]
+    m = get_close_matches(t, aliases.keys(), n=1, cutoff=0.75)    # e.g. "standerd", "premuim"
+    if m:
+        return aliases[m[0]]
+    raise ValueError(f"Could not read stall category from '{text}' (must be Standard or Premium).")
 
 
 def parse_days(text: str) -> int:
@@ -205,7 +221,8 @@ def parse_text(raw: str):
 
     for key, fn, label in (("paid", parse_amount, "Paid Amount"),
                            ("date", parse_date, "Booking date"),
-                           ("days", parse_days, "Booking days")):
+                           ("days", parse_days, "Booking days"),
+                           ("category", parse_category, "Stall category")):
         if not fields.get(key, "").strip():
             errors.append(f"{label} is missing.")
             data[key] = None
