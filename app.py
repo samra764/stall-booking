@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from google.oauth2.credentials import Credentials as UserCredentials
 from google.oauth2.service_account import Credentials
 
-from booking_parser import (EVENTS, PAYMENT_METHODS, normalize_contact, parse_date,
+from booking_parser import (DAY_OPTIONS, EVENTS, PAYMENT_METHODS, normalize_contact, parse_date,
                             parse_text, split_amount)
 
 # ----------------------------------------------------------------------------
@@ -40,7 +40,7 @@ TZ = ZoneInfo("Asia/Karachi")
 # ----------------------------------------------------------------------------
 # Look and feel (purple / gold theme, built for phones)
 # ----------------------------------------------------------------------------
-EVENT_COLORS = {"Jacranda": "#B3267F", "AMBLEM": "#E8702A", "Qawali Night": "#1FA39A", "ARID University": "#4C7BD9"}
+EVENT_COLORS = {"Jacranda": "#B3267F", "AMBLEM": "#E8702A", "Qawali Night": "#1FA39A", "ARID University": "#4C7BD9", "December Dastan": "#2E8B57"}
 THEME_CSS = """
 .block-container{padding-top:4.2rem;padding-bottom:3rem;max-width:760px}
 .sbk-hdr{background:#fff;border-radius:18px;padding:12px 14px 10px;margin-bottom:12px;text-align:center}
@@ -99,9 +99,9 @@ HEADERS = ["Booking ID", "Saved At", "Name", "Brand Name", "Brand Items",
            "Booked For (All Events)", "This Event", "Paid Amount (This Event)",
            "Total Paid (Whole Booking)", "Booking Date",
            "Contact", "Logo", "Payment Receipt", "Payment Method", "Received By",
-           "Other IDs of This Booking"]
-LAST_COL = "P"      # 16 columns: A..P
-EVENT_CODES = {"Jacranda": "JAC", "AMBLEM": "AMB", "Qawali Night": "QWL", "ARID University": "ARD"}
+           "Other IDs of This Booking", "Booking Days"]
+LAST_COL = "Q"      # 17 columns: A..Q
+EVENT_CODES = {"Jacranda": "JAC", "AMBLEM": "AMB", "Qawali Night": "QWL", "ARID University": "ARD", "December Dastan": "DEC"}
 COL_BRAND, COL_CONTACT = HEADERS.index("Brand Name"), HEADERS.index("Contact")   # 0-based
 
 
@@ -129,7 +129,7 @@ def fmt_rs(x):
     return f"Rs {x:,.0f}" if x.is_integer() else f"Rs {x:,.2f}"
 
 
-def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_by, booking_date):
+def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_by, booking_date, days=None):
     """Each row: (label, [lines shown on the picture], single-line text for copy/paste)."""
     rows = [("Stall", [brand], brand),
             ("Stall booked by", [booked_by], booked_by),
@@ -147,6 +147,9 @@ def receipt_rows(brand, booked_by, events, ids, amounts, paid, method, received_
     if received_by:
         rows.append(("Received by", [received_by], received_by))
     rows.append(("Date of booking", [booking_date], booking_date))
+    if days:
+        d_txt = f"{days} day" + ("s" if days > 1 else "")
+        rows.append(("Booked for", [d_txt], d_txt))
     return rows
 
 
@@ -338,7 +341,7 @@ def fix_heading_case(ws, first, canonical):
         ws.update(range_name=f"A1:{chr(64 + len(canon))}1", values=[canon])
         return canon
     return first
-SCHEMA_VERSION = "2026-11-14-arid-university"   # bump when the sheet layout changes
+SCHEMA_VERSION = "2026-12-04-booking-days"   # bump when the sheet layout changes
 EXPENSE_HEADERS = ["Expense ID", "Date", "What it was for", "Amount (Rs)", "Taken By", "Receipt Photo"]
 
 
@@ -569,7 +572,7 @@ def defaults():
     return {"f_name": "", "f_brand": "", "f_items": "", "f_events": [],
             "f_paid": 0.0,
             "f_date": datetime.now(TZ).date(), "f_contact": "",
-            "f_method": None, "f_received": "",
+            "f_method": None, "f_received": "", "f_days": None,
             "parse_errors": [], "parse_warnings": [], "parsed": False}
 
 
@@ -592,6 +595,7 @@ def do_parse():
     st.session_state.f_contact = data["contact"]
     st.session_state.f_method = data["method"]
     st.session_state.f_received = data["received_by"]
+    st.session_state.f_days = data["days"]
     st.session_state.parse_errors = errs
     st.session_state.parse_warnings = warns
     st.session_state.parsed = True
@@ -690,8 +694,8 @@ tab_new, tab_view, tab_search, tab_exp, tab_edit = st.tabs(
 with tab_new:
     st.subheader("Step 1 - Paste the booking details")
     st.text_area("Booking text", key="raw_text", height=230,
-                 placeholder="Name:\nBrand Name:\nBrand Items:\nBooked for: Jacranda, AMBLEM, qawali night\n"
-                             "Paid Amount:\nBooking date:\nContact:")
+                 placeholder="Name:\nBrand Name:\nBrand Items:\nBooked for: Jacranda, AMBLEM, December Dastan\n"
+                             "Paid Amount:\nBooking date:\nContact:\nDays: 1, 2 or 3")
     st.button("🔍 Read details", on_click=do_parse, type="primary",
               disabled=not st.session_state.raw_text.strip())
 
@@ -724,6 +728,8 @@ with tab_new:
                             step=500.0, key="f_paid")
             st.date_input("Booking date", key="f_date", format="DD/MM/YYYY")
             st.text_input("Contact", key="f_contact")
+            st.radio("Booking days (how many days)", DAY_OPTIONS, index=None, key="f_days",
+                     horizontal=True, format_func=lambda d: f"{d} day" + ("s" if d > 1 else ""))
 
         events = st.session_state.f_events
         paid = float(st.session_state.f_paid)
@@ -785,6 +791,8 @@ with tab_new:
                 problems.append(f"{label} is empty.")
         if not events:
             problems.append("Select at least one event.")
+        if st.session_state.f_days is None:
+            problems.append("Choose how many days the stall is booked for (1, 2 or 3).")
         if method is None:
             problems.append("Choose how the payment was made.")
         elif method == "No payment yet":
@@ -845,7 +853,7 @@ with tab_new:
                                    st.session_state.f_contact.strip(),
                                    logo_ref, receipt_ref, method,
                                    st.session_state.f_received.strip() if method != "No payment yet" else "",
-                                   others]
+                                   others, int(st.session_state.f_days)]
                             sheets[ev].append_row(row, value_input_option="RAW")
                             saved_to.append(ev)
                     except Exception as e:  # noqa
@@ -858,7 +866,7 @@ with tab_new:
             rows_for_receipt = receipt_rows(
                 brand_clean, st.session_state.f_name.strip(), events, ids, amounts, paid, method,
                 st.session_state.f_received.strip() if method != "No payment yet" else "",
-                st.session_state.f_date.strftime("%d-%b-%Y"))
+                st.session_state.f_date.strftime("%d-%b-%Y"), int(st.session_state.f_days))
             st.cache_data.clear()
             st.session_state.last_saved = {"msg": msg, "copy": receipt_text(rows_for_receipt),
                                            "png": make_receipt_png(rows_for_receipt),
@@ -1102,7 +1110,7 @@ ID_RE = re.compile(r"[A-Z]{3}-\d+")
 NO_REF = ("", "No payment yet", "Cash - no receipt photo", "No receipt photo", "No logo")
 COL = {h: i for i, h in enumerate(HEADERS)}                     # heading -> column position
 SHARED_FIELDS = ["Name", "Brand Name", "Brand Items", "Booking Date", "Contact", "Logo",
-                 "Payment Receipt", "Payment Method", "Received By"]
+                 "Payment Receipt", "Payment Method", "Received By", "Booking Days"]
 
 
 def has_ref(ref):
@@ -1169,6 +1177,8 @@ def render_booking_editor(g):
     except ValueError:
         cur_date = datetime.now(TZ).date()
     cur_method = first[COL["Payment Method"]]
+    cur_days = first[COL["Booking Days"]].strip()
+    days_idx = DAY_OPTIONS.index(int(cur_days)) if cur_days.isdigit() and int(cur_days) in DAY_OPTIONS else None
 
     with st.form(f"edit_booking_{sig}"):
         name = st.text_input("Name", value=first[COL["Name"]])
@@ -1179,6 +1189,8 @@ def render_booking_editor(g):
         method = st.radio("Payment method", PAYMENT_METHODS, horizontal=True,
                           index=PAYMENT_METHODS.index(cur_method) if cur_method in PAYMENT_METHODS else None)
         received = st.text_input("Received by", value=first[COL["Received By"]])
+        days = st.radio("Booking days (how many days)", DAY_OPTIONS, horizontal=True, index=days_idx,
+                        format_func=lambda d: f"{d} day" + ("s" if d > 1 else ""))
         st.markdown("**Paid amount for each event (Rs)**")
         amounts = {}
         for c, d in zip(st.columns(len(g)), g):
@@ -1234,6 +1246,7 @@ def render_booking_editor(g):
         row[COL["Contact"]] = contact_clean
         row[COL["Payment Method"]] = method
         row[COL["Received By"]] = "" if method == "No payment yet" else received
+        row[COL["Booking Days"]] = "" if days is None else days
         newrows[rid] = row
 
     with save_lock():

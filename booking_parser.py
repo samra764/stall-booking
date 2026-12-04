@@ -5,7 +5,7 @@ from difflib import get_close_matches
 
 from dateutil import parser as dateparser
 
-EVENTS = ["Jacranda", "AMBLEM", "Qawali Night", "ARID University"]
+EVENTS = ["Jacranda", "AMBLEM", "Qawali Night", "ARID University", "December Dastan"]
 
 # Every spelling we accept -> the one official event name (= the sheet/tab name)
 EVENT_ALIASES = {
@@ -17,6 +17,10 @@ EVENT_ALIASES = {
     "qawali nite": "Qawali Night", "qawalli night": "Qawali Night",
     "arid university": "ARID University", "arid": "ARID University", "arid uni": "ARID University",
     "arid universty": "ARID University", "aridu": "ARID University", "arid university rawalpindi": "ARID University",
+    "december dastan": "December Dastan", "december dastaan": "December Dastan",
+    "dec dastan": "December Dastan", "dastan": "December Dastan", "dastaan": "December Dastan",
+    "december datsan": "December Dastan", "decmeber dastan": "December Dastan",
+    "december dastan night": "December Dastan", "dec dastaan": "December Dastan",
 }
 
 # label written by the user (lower-case, no % sign) -> internal field
@@ -29,19 +33,46 @@ FIELD_KEYS = {
     # discount lines are still recognised (so they cause no warning) but are ignored
     "offered discount": "ignored", "offered discount %": "ignored", "discount": "ignored",
     "booking date": "date", "date": "date",
+    "days": "days", "no of days": "days", "number of days": "days", "booking days": "days",
+    "days booked": "days", "booked days": "days", "stall days": "days", "how many days": "days",
+    "duration": "days", "for days": "days",
     "contact": "contact", "phone": "contact", "contact number": "contact",
     "payment method": "method", "payment mode": "method", "payment type": "method",
     "payment": "method", "paid via": "method", "paid by": "method",
     "received by": "received", "collected by": "received",
 }
 
+DAY_OPTIONS = [1, 2, 3]      # how many days a stall can be booked for (change here if needed)
 PAYMENT_METHODS = ["Bank transfer", "JazzCash / Easypaisa", "Cash", "Cheque", "No payment yet"]
 
 LINE_RE = re.compile(r"^\s*([^:：\n]{1,40}?)\s*[:：]\s*(.*)$")
 
 
+_INLINE_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    + "|".join(r"\.?\s+".join(re.escape(w) for w in k.split())
+               for k in sorted(FIELD_KEYS, key=len, reverse=True))
+    + r")\s*%?\s*[:：]", re.I)
+
+
+def split_inline(raw: str) -> str:
+    """If several labelled fields sit on ONE line (Name: Ali, Brand: X, Paid: 500),
+    put each on its own line. Lines with a single label are left exactly as they are."""
+    out = []
+    for line in raw.splitlines():
+        starts = [m.start() for m in _INLINE_RE.finditer(line)]
+        if len(starts) > 1:
+            if line[:starts[0]].strip(" ,;|"):
+                out.append(line[:starts[0]])
+            cuts = starts + [len(line)]
+            out += [line[a:b].strip().rstrip(",;|").strip() for a, b in zip(cuts, cuts[1:])]
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def _clean_key(k: str) -> str:
-    return re.sub(r"\s+", " ", k.replace("%", "").strip().lower())
+    return re.sub(r"\s+", " ", k.replace("%", "").replace(".", "").strip().lower())
 
 
 def parse_events(text: str):
@@ -93,6 +124,18 @@ def parse_amount(text: str):
     return int(val) if val == int(val) else round(val, 2)
 
 
+def parse_days(text: str) -> int:
+    words = {"one": 1, "two": 2, "three": 3, "ek": 1, "do": 2, "teen": 3}
+    t = re.sub(r"[^a-z0-9 ]", " ", text.lower())
+    t = re.sub(r"\b(days?|din)\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    n = words.get(t) if t in words else (int(t) if re.fullmatch(r"\d+", t) else None)
+    if n is None or n not in DAY_OPTIONS:
+        opts = ", ".join(str(d) for d in DAY_OPTIONS)
+        raise ValueError(f"Could not read booking days from '{text}' (must be one of: {opts}).")
+    return n
+
+
 def parse_date(text: str) -> date:
     try:
         return dateparser.parse(text, dayfirst=True, fuzzy=False).date()
@@ -122,7 +165,7 @@ def parse_text(raw: str):
     """
     fields, errors, warnings = {}, [], []
     current = None
-    for line in raw.splitlines():
+    for line in split_inline(raw).splitlines():
         if not line.strip():
             continue
         m = LINE_RE.match(line)
@@ -161,7 +204,8 @@ def parse_text(raw: str):
         errors.append("No valid event found in 'Booked for'.")
 
     for key, fn, label in (("paid", parse_amount, "Paid Amount"),
-                           ("date", parse_date, "Booking date")):
+                           ("date", parse_date, "Booking date"),
+                           ("days", parse_days, "Booking days")):
         if not fields.get(key, "").strip():
             errors.append(f"{label} is missing.")
             data[key] = None
