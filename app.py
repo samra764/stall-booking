@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import hmac
 import io
 import json
@@ -11,22 +13,85 @@ from zoneinfo import ZoneInfo
 import gspread
 import pandas as pd
 import streamlit as st
+from dateutil import parser as dateparser
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from google.oauth2.credentials import Credentials as UserCredentials
 from google.oauth2.service_account import Credentials
 
-from booking_parser import EVENTS, PAYMENT_METHODS, parse_text, split_amount
+from booking_parser import (EVENTS, PAYMENT_METHODS, normalize_contact, parse_date,
+                            parse_text, split_amount)
 
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-st.set_page_config(page_title="Stall Booking Records", page_icon="🧾", layout="wide")
+BASE = Path(__file__).parent
+try:
+    _icon = Image.open(BASE / "logo_prowess.png")
+except Exception:  # noqa
+    _icon = "🧾"
+st.set_page_config(page_title="Stall Booking", page_icon=_icon, layout="centered")
 
 BASE = Path(__file__).parent
 CRED_FILE = BASE / "credentials.json"      # downloaded from Google Cloud (see guide)
 CONFIG_FILE = BASE / "config.json"         # created automatically by the sidebar
 FILES_DIR = BASE / "booking_files"         # logos / receipts are always saved here too
 TZ = ZoneInfo("Asia/Karachi")
+
+# ----------------------------------------------------------------------------
+# Look and feel (purple / gold theme, built for phones)
+# ----------------------------------------------------------------------------
+EVENT_COLORS = {"Jacranda": "#B3267F", "AMBLEM": "#E8702A", "Qawali Night": "#1FA39A", "ARID University": "#4C7BD9"}
+THEME_CSS = """
+.block-container{padding-top:4.2rem;padding-bottom:3rem;max-width:760px}
+.sbk-hdr{background:#fff;border-radius:18px;padding:12px 14px 10px;margin-bottom:12px;text-align:center}
+.sbk-logos{display:flex;align-items:center;justify-content:center;gap:16px}
+.sbk-logos img{height:84px;width:auto;max-width:48%}
+.sbk-sub{color:#B3267F;font-size:14px;font-weight:600;margin-top:6px;letter-spacing:.3px}
+.sbk-title{color:#3D1A5C;font-size:22px;font-weight:700}
+.sbk-cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:6px 0 10px}
+@media(min-width:640px){.sbk-cards{grid-template-columns:repeat(4,1fr)}}
+.sbk-card{background:#fff;border-radius:12px;padding:10px 12px}
+.sbk-k{font-size:12px;color:#7A4A9C}
+.sbk-v{font-size:21px;font-weight:700;color:#3D1A5C;line-height:1.25}
+.sbk-card.sbk-pf{background:#B3267F}
+.sbk-card.sbk-pf .sbk-k{color:#FBE3F1}
+.sbk-card.sbk-pf .sbk-v{color:#fff}
+.sbk-evs{display:grid;grid-template-columns:1fr;gap:8px;margin-bottom:10px}
+@media(min-width:640px){.sbk-evs{grid-template-columns:repeat(2,1fr)}}
+.sbk-ev{background:#fff;border-radius:12px;padding:9px 12px}
+.sbk-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sbk-tag{display:inline-block;color:#fff;font-size:12px;padding:2px 10px;border-radius:12px;white-space:nowrap}
+.sbk-n{font-size:13px;color:#3D1A5C;text-align:right}
+.sbk-bar{height:6px;border-radius:3px;background:#EFE3F7;margin-top:8px}
+.sbk-bar i{display:block;height:6px;border-radius:3px}
+.sbk-dia{display:flex;justify-content:center;gap:8px;margin:10px 0 6px}
+.sbk-dia i{width:9px;height:9px;transform:rotate(45deg);display:inline-block}
+button[data-baseweb="tab"]{padding:10px 9px}
+button[data-baseweb="tab"] p{font-size:14px}
+div[data-baseweb="tab-highlight"]{background-color:#F5C230 !important}
+button[data-testid="stBaseButton-primary"],button[data-testid="stBaseButton-primaryFormSubmit"],button[kind="primary"],button[kind="primaryFormSubmit"]{background-color:#F5C230 !important;border-color:#F5C230 !important;border-radius:24px;min-height:46px}
+button[data-testid="stBaseButton-primary"] p,button[data-testid="stBaseButton-primaryFormSubmit"] p,button[kind="primary"] p,button[kind="primaryFormSubmit"] p{color:#3D1A5C !important;font-weight:700}
+button[data-testid="stBaseButton-secondary"],button[data-testid="stBaseButton-secondaryFormSubmit"]{border-radius:24px;min-height:44px;border-color:#F5C230}
+input,textarea{font-size:16px !important}
+"""
+st.markdown(f"<style>{THEME_CSS}</style>", unsafe_allow_html=True)
+
+
+@st.cache_resource
+def _logo_uri(name):
+    p = BASE / name
+    return ("data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()) if p.exists() else None
+
+
+def render_header():
+    a, b = _logo_uri("logo_prowess.png"), _logo_uri("logo_expo.png")
+    imgs = "".join(f'<img src="{u}" alt="{alt}"/>' for u, alt in ((a, "PROWESS"), (b, "Be Pakistani Buy Pakistani")) if u)
+    top = f'<div class="sbk-logos">{imgs}</div>' if imgs else '<div class="sbk-title">Be Pakistani, Buy Pakistani</div>'
+    st.markdown(f'<div class="sbk-hdr">{top}<div class="sbk-sub">Stall booking records</div></div>',
+                unsafe_allow_html=True)
+
+
+render_header()
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets",
           "https://www.googleapis.com/auth/drive"]
 
@@ -36,7 +101,7 @@ HEADERS = ["Booking ID", "Saved At", "Name", "Brand Name", "Brand Items",
            "Contact", "Logo", "Payment Receipt", "Payment Method", "Received By",
            "Other IDs of This Booking"]
 LAST_COL = "P"      # 16 columns: A..P
-EVENT_CODES = {"Jacranda": "JAC", "AMBLEM": "AMB", "Qawali Night": "QWL"}
+EVENT_CODES = {"Jacranda": "JAC", "AMBLEM": "AMB", "Qawali Night": "QWL", "ARID University": "ARD"}
 COL_BRAND, COL_CONTACT = HEADERS.index("Brand Name"), HEADERS.index("Contact")   # 0-based
 
 
@@ -92,8 +157,17 @@ def receipt_text(rows):
     return "\n".join(out)
 
 
+def _logo_img(name, height):
+    try:
+        im = Image.open(BASE / name).convert("RGB")
+        return im.resize((round(im.width * height / im.height), height), Image.LANCZOS)
+    except Exception:  # noqa
+        return None
+
+
 def make_receipt_png(rows):
     W, M, LABEL_W, LH = 900, 50, 290, 40
+    PURPLE, GOLD = (61, 26, 92), (245, 194, 48)
     f_title, f_sub = _font(40, True), _font(24)
     f_label, f_val = _font(24), _font(28, True)
     laid, body_h = [], 0
@@ -103,24 +177,35 @@ def make_receipt_png(rows):
             wrapped += textwrap.wrap(str(ln), width=28) or [""]
         laid.append((label, wrapped))
         body_h += len(wrapped) * LH + 22
-    H = 190 + body_h + 110
+    HEAD, FOOT = 190, 150
+    H = HEAD + 30 + body_h + FOOT
     img = Image.new("RGB", (W, H), "white")
     d = ImageDraw.Draw(img)
-    d.rectangle([0, 0, W, 150], fill=(31, 111, 74))
-    d.text((M, 32), "Booking Confirmation", font=f_title, fill="white")
-    d.text((M, 95), EXPO_TITLE, font=f_sub, fill=(220, 240, 228))
-    y = 190
+    d.rectangle([0, 0, W, HEAD], fill=PURPLE)
+    d.rectangle([0, HEAD, W, HEAD + 8], fill=GOLD)
+    d.text((M, 50), "Booking", font=f_title, fill="white")
+    d.text((M, 100), "Confirmation", font=f_title, fill=GOLD)
+    logo = _logo_img("logo_expo.png", 120)
+    if logo:
+        bw, bh = logo.width + 30, 150
+        x0 = W - M - bw
+        d.rounded_rectangle([x0, 20, x0 + bw, 20 + bh], radius=22, fill="white")
+        img.paste(logo, (x0 + 15, 20 + (bh - logo.height) // 2))
+    y = HEAD + 40
     for label, wrapped in laid:
-        d.text((M, y + 6), label, font=f_label, fill=(110, 110, 110))
+        d.text((M, y + 6), label, font=f_label, fill=(122, 74, 156))
         for i, ln in enumerate(wrapped):
-            d.text((M + LABEL_W, y + i * LH), ln, font=f_val, fill=(30, 30, 30))
+            d.text((M + LABEL_W, y + i * LH), ln, font=f_val, fill=PURPLE)
         y += len(wrapped) * LH + 22
-        d.line([M, y - 10, W - M, y - 10], fill=(228, 228, 228), width=2)
-    d.text((M, y + 20), "Please keep your booking ID for any future contact.", font=f_sub, fill=(90, 90, 90))
+        d.line([M, y - 10, W - M, y - 10], fill=(236, 226, 244), width=2)
+    d.text((M, y + 24), "Please keep your booking ID", font=f_sub, fill=(90, 60, 120))
+    d.text((M, y + 54), "for any future contact.", font=f_sub, fill=(90, 60, 120))
+    plogo = _logo_img("logo_prowess.png", 100)
+    if plogo:
+        img.paste(plogo, (W - M - plogo.width, y + 10))
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return buf.getvalue()
-
 
 
 def secrets_get(key, default=None):
@@ -253,7 +338,7 @@ def fix_heading_case(ws, first, canonical):
         ws.update(range_name=f"A1:{chr(64 + len(canon))}1", values=[canon])
         return canon
     return first
-SCHEMA_VERSION = "2026-10-27-tolerant-headings"   # bump when the sheet layout changes
+SCHEMA_VERSION = "2026-11-14-arid-university"   # bump when the sheet layout changes
 EXPENSE_HEADERS = ["Expense ID", "Date", "What it was for", "Amount (Rs)", "Taken By", "Receipt Photo"]
 
 
@@ -285,86 +370,119 @@ def ensure_expenses_sheet(sh):
     return ws
 
 
-def next_expense_id(ws):
+LOG_TITLE = "Edit Log"
+LOG_HEADERS = ["Time", "Edited By", "Record Type", "ID", "Field", "Old Value", "New Value", "Reason"]
+
+
+def ensure_log_sheet(sh):
+    """Creates the 'Edit Log' tab: one row for every change ever made to a saved record."""
+    existing = {w.title: w for w in sh.worksheets()}
+    if LOG_TITLE not in existing:
+        ws = sh.add_worksheet(title=LOG_TITLE, rows=2000, cols=len(LOG_HEADERS))
+        ws.append_row(LOG_HEADERS, value_input_option="RAW")
+        ws.freeze(rows=1)
+        try:
+            ws.format("A1:H1", {"textFormat": {"bold": True},
+                                "backgroundColor": {"red": 0.9, "green": 0.9, "blue": 0.97}})
+        except Exception as e:  # noqa
+            print(f"Edit Log formatting skipped: {e}")
+        return ws
+    ws = existing[LOG_TITLE]
+    first = fix_heading_case(ws, ws.row_values(1), LOG_HEADERS)
+    if first != LOG_HEADERS:
+        if not any(ws.get_all_values()):
+            ws.append_row(LOG_HEADERS, value_input_option="RAW")
+        else:
+            raise RuntimeError("The 'Edit Log' tab already has data with different column headings.")
+    return ws
+
+
+def next_expense_id(ws, log_ws=None):
+    """EXP-001, EXP-002 ... never re-using a number, even one that was deleted (the Edit Log remembers it)."""
     top = 0
-    for v in ws.col_values(1)[1:]:
+    ids = list(ws.col_values(1)[1:])
+    if log_ws is not None:
+        ids += log_ws.col_values(4)[1:]
+    for v in ids:
         m = re.fullmatch(r"EXP-(\d+)", v.strip())
         if m:
             top = max(top, int(m.group(1)))
     return f"EXP-{top + 1:03d}"
 
 
-def write_profit_block(ws):
-    """Adds the 'Profit' lines to the Summary tab (rows 19-22), only if that spot is empty."""
-    try:
-        cur = ws.get_values("A19:B22")
-        if any(any(str(c).strip() for c in r) for r in cur):
-            return
-        amount_col = chr(ord("A") + EXPENSE_HEADERS.index("Amount (Rs)"))
-        rows = [["Profit", "Amount (Rs)"],
-                ["Total collected from stalls", "=C8"],
-                ["Total expenses", f"=SUM('{EXPENSE_TITLE}'!{amount_col}2:{amount_col})"],
-                ["PROFIT (collected - expenses)", "=B20-B21"]]
-        ws.update(range_name="A19", values=rows, value_input_option="USER_ENTERED")
-        try:
-            green = {"backgroundColor": {"red": 0.85, "green": 0.92, "blue": 0.85}}
-            ws.format("A19:B19", {"textFormat": {"bold": True}, **green})
-            ws.format("B20:B22", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}})
-            ws.format("A22:B22", {"textFormat": {"bold": True}})
-        except Exception as e:  # noqa
-            print(f"Profit block formatting skipped: {e}")
-    except Exception as e:  # noqa
-        print(f"Profit block could not be written: {e}")
-
-
 def ensure_summary_sheet(sh):
-    """Creates a 'Summary' tab (first tab) with live formulas over the three event tabs.
-    Created once; if it already exists it is left alone so your own edits are never overwritten."""
+    """The 'Summary' tab: live formulas over all event tabs, plus the expenses and profit lines.
+    If the app made an older version of it (for example before an event was added), the tab is
+    rebuilt. A Summary tab that you made yourself (different title cell) is never touched."""
+    n = len(EVENTS)
+    marker = f"(layout: {n} events)"
     existing = {w.title: w for w in sh.worksheets()}
-    if SUMMARY_TITLE in existing:             # already there: only add the new Profit lines if missing
-        write_profit_block(existing[SUMMARY_TITLE])
-        return
+    if SUMMARY_TITLE in existing:
+        try:
+            top = existing[SUMMARY_TITLE].get_values("A1:A2")
+        except Exception:  # noqa
+            top = []
+        a1 = top[0][0] if top and top[0] else ""
+        a2 = top[1][0] if len(top) > 1 and top[1] else ""
+        if a1 != "Stall Booking Summary" or marker in a2:
+            return                                        # not ours, or already up to date
+        sh.del_worksheet(existing[SUMMARY_TITLE])         # ours but an older layout: rebuild it
     col = lambda name: chr(ord("A") + HEADERS.index(name))        # column letter of a heading
     paid, contact, method = col("Paid Amount (This Event)"), col("Contact"), col("Payment Method")
     ids = col("Booking ID")
+    amount_col = chr(ord("A") + EXPENSE_HEADERS.index("Amount (Rs)"))
     q = lambda ev: f"'{ev}'"
-    rows = [["Stall Booking Summary", "", "", "", ""],
-            ["Updates automatically from the three event tabs. Do not type inside the tables.", "", "", "", ""],
-            ["", "", "", "", ""],
-            ["Event", "Stall bookings", "Payment collected (Rs)", "", ""]]
-    for i, ev in enumerate(EVENTS):
-        rows.append([ev, f"=COUNTA({q(ev)}!{ids}2:{ids})", f"=SUM({q(ev)}!{paid}2:{paid})", "", ""])
-    first, last = 5, 4 + len(EVENTS)
-    rows.append(["TOTAL", f"=SUM(B{first}:B{last})", f"=SUM(C{first}:C{last})", "", ""])
+    width = n + 2
+    pad = lambda row: list(row) + [""] * (width - len(row))
+    last_ev_col, total_col = chr(ord("A") + n), chr(ord("A") + n + 1)
+    rows = [pad(["Stall Booking Summary"]),
+            pad([f"Updates automatically from the event tabs. Do not type inside the tables. {marker}"]),
+            pad([]),
+            pad(["Event", "Stall bookings", "Payment collected (Rs)"])]
+    for ev in EVENTS:
+        rows.append(pad([ev, f"=COUNTA({q(ev)}!{ids}2:{ids})", f"=SUM({q(ev)}!{paid}2:{paid})"]))
+    first, last = 5, 4 + n
+    total_row = last + 1
+    rows.append(pad(["TOTAL", f"=SUM(B{first}:B{last})", f"=SUM(C{first}:C{last})"]))
+    rows.append(pad([]))
     stack = ";".join(f"{q(ev)}!{contact}2:{contact}" for ev in EVENTS)
-    rows.append(["", "", "", "", ""])
-    rows.append(["Unique stalls (a stall booked for several events counts once)",
-                 f'=IFERROR(ROWS(UNIQUE(FILTER({{{stack}}},{{{stack}}}<>""))),0)', "", "", ""])
+    rows.append(pad(["Unique stalls (a stall booked for several events counts once)",
+                     f'=IFERROR(ROWS(UNIQUE(FILTER({{{stack}}},{{{stack}}}<>""))),0)']))
     unpaid = "+".join(f'COUNTIF({q(ev)}!{method}2:{method},"No payment yet")' for ev in EVENTS)
-    rows.append(["Bookings with no payment yet", f"={unpaid}", "", "", ""])
-    rows.append(["", "", "", "", ""])
-    rows.append(["Payment collected by method (Rs)"] + EVENTS + ["Total"])
-    start = len(rows) + 1
+    rows.append(pad(["Bookings with no payment yet", f"={unpaid}"]))
+    rows.append(pad([]))
+    rows.append(pad(["Payment collected by method (Rs)"] + EVENTS + ["Total"]))
+    hdr = len(rows)
+    start = hdr + 1
     for i, m in enumerate(PAYMENT_METHODS[:-1]):                   # all methods except 'No payment yet'
         r = start + i
-        rows.append([m] + [f"=SUMIF({q(ev)}!{method}2:{method},$A{r},{q(ev)}!{paid}2:{paid})"
-                           for ev in EVENTS] + [f"=SUM(B{r}:D{r})"])
-    ws = sh.add_worksheet(title=SUMMARY_TITLE, rows=40, cols=6, index=0)
+        rows.append(pad([m] + [f"=SUMIF({q(ev)}!{method}2:{method},$A{r},{q(ev)}!{paid}2:{paid})"
+                               for ev in EVENTS] + [f"=SUM(B{r}:{last_ev_col}{r})"]))
+    end = len(rows)
+    rows.append(pad([]))
+    prof = len(rows) + 1
+    rows.append(pad(["Profit", "Amount (Rs)"]))
+    rows.append(pad(["Total collected from stalls", f"=C{total_row}"]))
+    rows.append(pad(["Total expenses", f"=SUM('{EXPENSE_TITLE}'!{amount_col}2:{amount_col})"]))
+    rows.append(pad(["PROFIT (collected - expenses)", f"=B{prof + 1}-B{prof + 2}"]))
+    ws = sh.add_worksheet(title=SUMMARY_TITLE, rows=max(40, len(rows) + 5), cols=width, index=0)
     ws.update(range_name="A1", values=rows, value_input_option="USER_ENTERED")
     try:                                   # looks only; the numbers are already in place
         bold = {"textFormat": {"bold": True}}
+        green = {"backgroundColor": {"red": 0.85, "green": 0.92, "blue": 0.85}}
+        num = {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}
         ws.format("A1", {"textFormat": {"bold": True, "fontSize": 16}})
-        ws.format("A4:C4", {**bold, "backgroundColor": {"red": 0.85, "green": 0.92, "blue": 0.85}})
-        ws.format(f"A{last + 1}:C{last + 1}", bold)
-        hdr = start - 1
-        ws.format(f"A{hdr}:E{hdr}", {**bold, "backgroundColor": {"red": 0.85, "green": 0.92, "blue": 0.85}})
-        ws.format("C5:C8", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}})
-        ws.format(f"B{start}:E{start + len(PAYMENT_METHODS) - 2}",
-                  {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}})
-        ws.columns_auto_resize(0, 4)
+        ws.format("A4:C4", {**bold, **green})
+        ws.format(f"A{total_row}:C{total_row}", bold)
+        ws.format(f"C5:C{total_row}", num)
+        ws.format(f"A{hdr}:{total_col}{hdr}", {**bold, **green})
+        ws.format(f"B{start}:{total_col}{end}", num)
+        ws.format(f"A{prof}:B{prof}", {**bold, **green})
+        ws.format(f"B{prof + 1}:B{prof + 3}", num)
+        ws.format(f"A{prof + 3}:B{prof + 3}", bold)
+        ws.columns_auto_resize(0, width)
     except Exception as e:  # noqa
         print(f"Summary formatting skipped: {e}")
-    write_profit_block(ws)
 
 
 def find_duplicates(sheets, events, brand, contact):
@@ -495,7 +613,7 @@ if st.session_state.pop("do_reset_now", False):
 # ----------------------------------------------------------------------------
 _pw = secrets_get("app_password")
 if _pw and not st.session_state.get("authed"):
-    st.title("🔒 Stall Booking Records")
+    st.subheader("🔒 Enter the password")
     entered = st.text_input("Password", type="password")
     if entered:
         if hmac.compare_digest(entered.encode(), str(_pw).encode()):
@@ -543,14 +661,19 @@ def connect(url, schema_version):
         expenses_ws = None
         print(f"Expenses sheet problem: {e}")
     try:
+        log_ws = ensure_log_sheet(sh)
+    except Exception as e:  # noqa
+        log_ws = None
+        print(f"Edit Log problem: {e}")
+    try:
         ensure_summary_sheet(sh)
     except Exception as e:  # noqa - the summary is a bonus; never stop bookings because of it
         print(f"Summary sheet could not be created: {e}")
-    return sh, sheets, expenses_ws
+    return sh, sheets, expenses_ws, log_ws
 
 
 try:
-    sh, sheets, expenses_ws = connect(cfg["sheet_url"], SCHEMA_VERSION)
+    sh, sheets, expenses_ws, log_ws = connect(cfg["sheet_url"], SCHEMA_VERSION)
 except Exception as e:  # noqa
     st.error(f"Could not open the Google Sheet: {e}")
     st.stop()
@@ -560,8 +683,9 @@ st.sidebar.success(f"Connected: {sh.title}")
 # ----------------------------------------------------------------------------
 # Main UI
 # ----------------------------------------------------------------------------
-st.title("🧾 Stall Booking Records")
-tab_new, tab_view, tab_search, tab_exp = st.tabs(["➕ New booking", "📊 Records", "🔎 Search", "💸 Expenses"])
+dash = st.container()          # filled in at the very end, once all the helper functions exist
+tab_new, tab_view, tab_search, tab_exp, tab_edit = st.tabs(
+    ["➕ New booking", "📊 Records", "🔎 Search", "💸 Expenses", "✏️ Edit"])
 
 with tab_new:
     st.subheader("Step 1 - Paste the booking details")
@@ -814,7 +938,7 @@ with tab_search:
         st.rerun()
     if not q.strip():
         st.caption("Type part of a brand or person name, a phone number, or an ID such as JAC-014 "
-                   "(or just 14). All three events are searched together.")
+                   "(or just 14). All events are searched together.")
     else:
         all_rows = load_all_rows()
         groups = {}
@@ -927,7 +1051,7 @@ with tab_exp:
                             st.warning(f"An identical expense is already recorded ({same[0][0]}). "
                                        "Nothing was saved. Tick the box if it is really a second one.")
                         else:
-                            exp_id = next_expense_id(expenses_ws)
+                            exp_id = next_expense_id(expenses_ws, log_ws)
                             receipt_ref, photo_warn = "No receipt photo", None
                             if e_receipt is not None:
                                 _, receipt_ref, photo_warn = save_uploads(exp_id, None, e_receipt)
@@ -950,12 +1074,6 @@ with tab_exp:
             st.rerun()
         vals = read_all(expenses_ws, EXPENSE_TITLE)
         data = [r + [""] * (len(EXPENSE_HEADERS) - len(r)) for r in vals[1:]]
-        spent = sum(_amount(r[3]) for r in data)
-        collected = total_collected()
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Collected from stalls", rs(collected))
-        c2.metric("Total expenses", rs(spent))
-        c3.metric("Profit so far", rs(collected - spent))
         if data:
             by_person = {}
             for r in data:
@@ -975,3 +1093,400 @@ with tab_exp:
             st.caption(f"{missing} of {len(data)} expenses have no receipt photo.")
         else:
             st.caption("No expenses recorded yet.")
+
+
+# ----------------------------------------------------------------------------
+# Editing saved records (bookings and expenses)
+# ----------------------------------------------------------------------------
+ID_RE = re.compile(r"[A-Z]{3}-\d+")
+NO_REF = ("", "No payment yet", "Cash - no receipt photo", "No receipt photo", "No logo")
+COL = {h: i for i, h in enumerate(HEADERS)}                     # heading -> column position
+SHARED_FIELDS = ["Name", "Brand Name", "Brand Items", "Booking Date", "Contact", "Logo",
+                 "Payment Receipt", "Payment Method", "Received By"]
+
+
+def has_ref(ref):
+    return str(ref).strip() not in NO_REF
+
+
+def clean_num(x):
+    x = float(x)
+    return int(x) if x.is_integer() else round(x, 2)
+
+
+def now_text():
+    return datetime.now(TZ).strftime("%d-%b-%Y %H:%M:%S")
+
+
+def fresh_row(ws, rid, width):
+    """Reads the sheet again right now and returns (row number, row values) for an ID."""
+    for i, r in enumerate(ws.get_all_values(), start=1):
+        if r and r[0] == rid:
+            return i, ([str(c) for c in r] + [""] * width)[:width]
+    return None, None
+
+
+def booking_groups():
+    """A booking = all the event rows linked to each other (JAC-001 + QWL-001 ...)."""
+    rows = load_all_rows()
+    by_id = {r.get("Booking ID", ""): r for r in rows if r.get("Booking ID")}
+    groups, seen = [], set()
+    for r in rows:
+        rid = r.get("Booking ID", "")
+        if not rid or rid in seen:
+            continue
+        linked = [rid] + [i for i in ID_RE.findall(r.get("Other IDs of This Booking", ""))
+                          if i in by_id and i != rid]
+        seen.update(linked)
+        groups.append([by_id[i] for i in linked])
+
+    def newest(g):
+        try:
+            return dateparser.parse(g[0].get("Saved At", ""), dayfirst=True)
+        except Exception:  # noqa
+            return datetime.min
+    return sorted(groups, key=newest, reverse=True)
+
+
+def group_label(g):
+    return f"{', '.join(d['Booking ID'] for d in g)} - {g[0].get('Brand Name', '')} ({g[0].get('Name', '')})"
+
+
+def render_booking_editor(g):
+    ids = [d["Booking ID"] for d in g]
+    snap = {d["Booking ID"]: [str(d.get(h, "")) for h in HEADERS] for d in g}
+    sig = hashlib.md5(json.dumps(snap, sort_keys=True).encode()).hexdigest()[:8]
+    first = snap[ids[0]]
+    st.caption("Events in this booking: " + ", ".join(f"{d['Booking ID']} ({d['_event']})" for d in g))
+    for label, col in (("logo", "Logo"), ("receipt", "Payment Receipt")):
+        ref = first[COL[col]]
+        if ref.startswith("http"):
+            st.link_button(f"Open current {label}", ref)
+        else:
+            st.caption(f"Current {label}: {ref or '-'}")
+    try:
+        cur_date = parse_date(first[COL["Booking Date"]])
+    except ValueError:
+        cur_date = datetime.now(TZ).date()
+    cur_method = first[COL["Payment Method"]]
+
+    with st.form(f"edit_booking_{sig}"):
+        name = st.text_input("Name", value=first[COL["Name"]])
+        brand = st.text_input("Brand Name", value=first[COL["Brand Name"]])
+        items = st.text_area("Brand Items", value=first[COL["Brand Items"]])
+        contact = st.text_input("Contact", value=first[COL["Contact"]])
+        bdate = st.date_input("Booking date", value=cur_date, format="DD/MM/YYYY")
+        method = st.radio("Payment method", PAYMENT_METHODS, horizontal=True,
+                          index=PAYMENT_METHODS.index(cur_method) if cur_method in PAYMENT_METHODS else None)
+        received = st.text_input("Received by", value=first[COL["Received By"]])
+        st.markdown("**Paid amount for each event (Rs)**")
+        amounts = {}
+        for c, d in zip(st.columns(len(g)), g):
+            with c:
+                rid = d["Booking ID"]
+                amounts[rid] = st.number_input(f"{d['_event']} ({rid})", min_value=0.0, step=500.0,
+                                               value=float(_amount(snap[rid][COL["Paid Amount (This Event)"]])))
+        new_logo = st.file_uploader("Add or replace the logo (optional) - saved as PNG",
+                                    type=["png", "jpg", "jpeg", "webp"])
+        new_receipt = st.file_uploader("Add or replace the payment receipt (optional) - saved as PNG",
+                                       type=["png", "jpg", "jpeg", "webp"])
+        edited_by = st.text_input("Edited by (your name)")
+        reason = st.text_input("Reason for the change (optional)")
+        submitted = st.form_submit_button("💾 Save changes", type="primary")
+    if not submitted:
+        return
+
+    # ---------------- checks ----------------
+    name, brand, items, received = (" ".join(x.split()) for x in (name, brand, items, received))
+    total = round(sum(amounts.values()), 2)
+    problems = []
+    for lab, val in (("Name", name), ("Brand Name", brand), ("Brand Items", items),
+                     ("Contact", contact.strip()), ("Edited by", " ".join(edited_by.split()))):
+        if not val:
+            problems.append(f"{lab} cannot be empty.")
+    if method is None:
+        problems.append("Choose the payment method.")
+    elif method == "No payment yet":
+        if total != 0:
+            problems.append("Payment method is 'No payment yet' but amounts are entered - set them to 0 "
+                            "or choose the real payment method.")
+    else:
+        if total <= 0:
+            problems.append("The paid amounts are all 0 - enter them, or choose 'No payment yet'.")
+        if not received:
+            problems.append("Enter who received the payment.")
+        if method != "Cash" and new_receipt is None and not has_ref(first[COL["Payment Receipt"]]):
+            problems.append("This payment method needs a receipt photo - please add one.")
+    if problems:
+        st.error("Nothing was saved:\n\n" + "\n".join(f"- {p}" for p in problems))
+        return
+    contact_clean, contact_warn = normalize_contact(contact)
+    if contact_warn:
+        st.warning(contact_warn)
+
+    # ---------------- build the new rows ----------------
+    new_logo_ref, new_receipt_ref = first[COL["Logo"]], first[COL["Payment Receipt"]]
+    newrows = {}
+    for rid in ids:
+        row = list(snap[rid])
+        row[COL["Name"]], row[COL["Brand Name"]], row[COL["Brand Items"]] = name, brand, items
+        row[COL["Booking Date"]] = bdate.strftime("%d-%b-%Y")
+        row[COL["Contact"]] = contact_clean
+        row[COL["Payment Method"]] = method
+        row[COL["Received By"]] = "" if method == "No payment yet" else received
+        newrows[rid] = row
+
+    with save_lock():
+        # 1) has someone else changed these rows since they were loaded?
+        locs = {}
+        for d in g:
+            rid = d["Booking ID"]
+            rownum, cur = fresh_row(sheets[d["_event"]], rid, len(HEADERS))
+            if rownum is None or cur != [str(x) for x in snap[rid]][:len(HEADERS)]:
+                st.error("This booking was changed by someone else (or removed) while you were editing. "
+                         "Nothing was saved. Choose it again to see the latest version.")
+                return
+            locs[rid] = rownum
+        # 2) new photos (before anything is written)
+        if new_logo is not None or new_receipt is not None:
+            tag = "_".join(ids) + "_edit_" + datetime.now(TZ).strftime("%H%M%S")
+            try:
+                lref, rref, warn = save_uploads(tag, new_logo, new_receipt)
+            except Exception as e:  # noqa
+                st.error(f"Nothing was saved. {e}")
+                return
+            if new_logo is not None:
+                new_logo_ref = lref
+            if new_receipt is not None:
+                new_receipt_ref = rref
+            if warn:
+                st.warning(warn)
+        for rid in ids:
+            newrows[rid][COL["Logo"]], newrows[rid][COL["Payment Receipt"]] = new_logo_ref, new_receipt_ref
+            newrows[rid][COL["Paid Amount (This Event)"]] = clean_num(amounts[rid])
+            newrows[rid][COL["Total Paid (Whole Booking)"]] = clean_num(total)
+        # 3) what exactly changed (for the Edit Log)
+        old0, new0 = snap[ids[0]], newrows[ids[0]]
+        who, joined = " ".join(edited_by.split()), ", ".join(ids)
+        changes = [(joined, f, old0[COL[f]], str(new0[COL[f]])) for f in SHARED_FIELDS
+                   if old0[COL[f]] != str(new0[COL[f]])]
+        for rid in ids:
+            j = COL["Paid Amount (This Event)"]
+            if float(_amount(snap[rid][j])) != float(newrows[rid][j]):
+                changes.append((rid, "Paid Amount (This Event)", snap[rid][j], str(newrows[rid][j])))
+        if not changes:
+            st.info("Nothing was changed, so nothing was saved.")
+            return
+        # 4) write
+        done = []
+        try:
+            for d in g:
+                rid, r = d["Booking ID"], locs[d["Booking ID"]]
+                sheets[d["_event"]].update(range_name=f"A{r}:{LAST_COL}{r}", values=[newrows[rid]],
+                                           value_input_option="RAW")
+                done.append(rid)
+        except Exception as e:  # noqa
+            st.error(f"Only some rows were updated ({', '.join(done) or 'none'}) before an error: {e}. "
+                     "Open the booking again and check it.")
+            return
+        try:
+            stamp = now_text()
+            log_ws.append_rows([[stamp, who, "Booking", i, f, o, n, reason.strip()]
+                                for i, f, o, n in changes], value_input_option="RAW")
+        except Exception as e:  # noqa
+            st.warning(f"The changes were saved but could not be written to the Edit Log: {e}")
+    st.cache_data.clear()
+    st.session_state.edit_msg = f"Saved the changes to {', '.join(ids)} ({len(changes)} change(s) logged)."
+    st.session_state.reset_edit_choice = True
+    st.rerun()
+
+
+def render_expense_editor():
+    st.divider()
+    st.subheader("Edit or delete an expense")
+    if log_ws is None:
+        st.error("The 'Edit Log' tab could not be prepared, so editing is switched off.")
+        return
+    msg = st.session_state.pop("exp_edit_msg", None)
+    if msg:
+        st.success(msg)
+    vals = read_all(expenses_ws, EXPENSE_TITLE)
+    width = len(EXPENSE_HEADERS)
+    rows = [([str(c) for c in r] + [""] * width)[:width] for r in vals[1:] if r and r[0]]
+    if not rows:
+        st.caption("No expenses to edit yet.")
+        return
+    labels = [f"{r[0]} - {r[2]} - Rs {_amount(r[3]):,.0f} - {r[4] or 'no name'}" for r in reversed(rows)]
+    by_label = dict(zip(labels, reversed(rows)))
+    if st.session_state.pop("reset_exp_choice", False):
+        st.session_state["exp_choice"] = None
+    choice = st.selectbox("Choose the expense (type to search)", labels, index=None, key="exp_choice")
+    if choice is None:
+        return
+    snap = by_label[choice]
+    rid = snap[0]
+    sig = hashlib.md5(json.dumps(snap).encode()).hexdigest()[:8]
+    ref = snap[5]
+    if ref.startswith("http"):
+        st.link_button("Open current receipt photo", ref)
+    else:
+        st.caption(f"Current receipt photo: {ref or '-'}")
+    try:
+        cur_date = datetime.strptime(snap[1], "%d-%b-%Y").date()
+    except ValueError:
+        cur_date = datetime.now(TZ).date()
+    with st.form(f"edit_expense_{sig}"):
+        e_date = st.date_input("Date", value=cur_date, format="DD/MM/YYYY")
+        e_what = st.text_input("What was it for?", value=snap[2])
+        e_amount = st.number_input("Amount (Rs)", min_value=0.0, step=100.0, value=float(_amount(snap[3])))
+        e_taken = st.text_input("Money taken by", value=snap[4])
+        e_photo = st.file_uploader("Add or replace the receipt photo (optional) - saved as PNG",
+                                   type=["png", "jpg", "jpeg", "webp"])
+        e_by = st.text_input("Edited by (your name)")
+        e_reason = st.text_input("Reason (optional)")
+        c_save, c_del = st.columns(2)
+        with c_save:
+            do_save = st.form_submit_button("💾 Save changes", type="primary")
+        with c_del:
+            do_delete = st.form_submit_button("🗑 Delete this expense")
+        confirm = st.checkbox("To delete, tick here to confirm (the deleted entry stays in the Edit Log)")
+    if not (do_save or do_delete):
+        return
+    who = " ".join(e_by.split())
+    if not who:
+        st.error("Please write your name in 'Edited by'. Nothing was changed.")
+        return
+    if do_delete and not confirm:
+        st.error("Tick the confirmation box to delete. Nothing was changed.")
+        return
+    what, taken = " ".join(e_what.split()), " ".join(e_taken.split())
+    if do_save and (not what or not taken or e_amount <= 0):
+        st.error("What it was for, the amount (more than 0) and who took the money are all required. "
+                 "Nothing was saved.")
+        return
+
+    with save_lock():
+        rownum, cur = fresh_row(expenses_ws, rid, width)
+        if rownum is None or cur != snap:
+            st.error("This expense was changed by someone else (or removed) while you were editing. "
+                     "Nothing was saved. Choose it again to see the latest version.")
+            return
+        stamp = now_text()
+        if do_delete:
+            try:
+                expenses_ws.delete_rows(rownum)
+                log_ws.append_rows([[stamp, who, "Expense", rid, f, snap[i], "(deleted)", e_reason.strip()]
+                                    for i, f in enumerate(EXPENSE_HEADERS)], value_input_option="RAW")
+            except Exception as e:  # noqa
+                st.error(f"The delete did not finish: {e}. Please check the Expenses tab.")
+                return
+            st.cache_data.clear()
+            st.session_state.exp_edit_msg = f"Deleted {rid}. It is recorded in the Edit Log."
+        else:
+            new_ref = snap[5]
+            if e_photo is not None:
+                try:
+                    _, new_ref, warn = save_uploads(f"{rid}_edit_{datetime.now(TZ):%H%M%S}", None, e_photo)
+                except Exception as e:  # noqa
+                    st.error(f"Nothing was saved. {e}")
+                    return
+                if warn:
+                    st.warning(warn)
+            new = [rid, e_date.strftime("%d-%b-%Y"), what, clean_num(e_amount), taken, new_ref]
+            changes = [(f, snap[i], str(new[i])) for i, f in enumerate(EXPENSE_HEADERS)
+                       if i and snap[i] != str(new[i])]
+            if not changes:
+                st.info("Nothing was changed, so nothing was saved.")
+                return
+            try:
+                expenses_ws.update(range_name=f"A{rownum}:F{rownum}", values=[new], value_input_option="RAW")
+            except Exception as e:  # noqa
+                st.error(f"Nothing was saved: {e}")
+                return
+            try:
+                log_ws.append_rows([[stamp, who, "Expense", rid, f, o, n, e_reason.strip()]
+                                    for f, o, n in changes], value_input_option="RAW")
+            except Exception as e:  # noqa
+                st.warning(f"The change was saved but could not be written to the Edit Log: {e}")
+            st.cache_data.clear()
+            st.session_state.exp_edit_msg = f"Saved the changes to {rid} ({len(changes)} change(s) logged)."
+    st.session_state.reset_exp_choice = True
+    st.rerun()
+
+
+with tab_exp:
+    if expenses_ws is not None:
+        render_expense_editor()
+
+with tab_edit:
+    st.subheader("Edit a saved booking")
+    st.caption("Change or add details of a booking that is already saved. Every change is written to the "
+               "'Edit Log' tab, with the old and new value, your name and the time.")
+    if log_ws is None:
+        st.error("The 'Edit Log' tab could not be prepared in your Google Sheet, so editing is switched off. "
+                 "If a tab called 'Edit Log' already exists with other headings, rename it and restart the app.")
+    else:
+        msg = st.session_state.pop("edit_msg", None)
+        if msg:
+            st.success(msg)
+        if st.session_state.pop("reset_edit_choice", False):
+            st.session_state["edit_choice"] = None
+        groups = booking_groups()
+        if not groups:
+            st.caption("No bookings saved yet.")
+        else:
+            labels = [group_label(g) for g in groups]
+            choice = st.selectbox("Choose the booking (type a brand, person, phone number or ID to search)",
+                                  labels, index=None, key="edit_choice")
+            if choice is not None:
+                render_booking_editor(groups[labels.index(choice)])
+        with st.expander("Recent changes (Edit Log)"):
+            lv = read_all(log_ws, LOG_TITLE)
+            if len(lv) > 1:
+                ld = [([str(c) for c in r] + [""] * len(LOG_HEADERS))[:len(LOG_HEADERS)] for r in lv[1:]]
+                st.dataframe(pd.DataFrame(ld, columns=LOG_HEADERS).iloc[::-1].head(40), hide_index=True)
+            else:
+                st.caption("No changes recorded yet.")
+
+
+# ----------------------------------------------------------------------------
+# Home-page summary (shown above the tabs)
+# ----------------------------------------------------------------------------
+def render_dashboard():
+    rows = load_all_rows()
+    stalls = {stall_key(d) for d in rows if stall_key(d)}
+    per = {ev: [0, 0.0] for ev in EVENTS}
+    for d in rows:
+        if d["_event"] in per:
+            per[d["_event"]][0] += 1
+            per[d["_event"]][1] += _amount(d.get("Paid Amount (This Event)", ""))
+    collected = sum(v[1] for v in per.values())
+    spent = 0.0
+    if expenses_ws is not None:
+        ev = read_all(expenses_ws, EXPENSE_TITLE)
+        spent = sum(_amount(r[3]) for r in ev[1:] if len(r) > 3)
+    profit = collected - spent
+    cards = [("Stalls booked", str(len(stalls)), ""), ("Collected", rs(collected), ""),
+             ("Expenses", rs(spent), ""), ("Profit so far", rs(profit), " sbk-pf")]
+    html = '<div class="sbk-cards">' + "".join(
+        f'<div class="sbk-card{c}"><div class="sbk-k">{k}</div><div class="sbk-v">{v}</div></div>'
+        for k, v, c in cards) + "</div>"
+    html += '<div class="sbk-evs">'
+    for ev_name in EVENTS:
+        n, amt = per[ev_name]
+        pct = round(100 * amt / collected) if collected > 0 else 0
+        color = EVENT_COLORS.get(ev_name, "#B3267F")
+        html += (f'<div class="sbk-ev"><div class="sbk-row"><span class="sbk-tag" style="background:{color}">{ev_name}</span>'
+                 f'<span class="sbk-n">{n} stall{"s" if n != 1 else ""} · {rs(amt)}</span></div>'
+                 f'<div class="sbk-bar"><i style="width:{pct}%;background:{color}"></i></div></div>')
+    html += "</div>"
+    html += '<div class="sbk-dia">' + "".join(
+        f'<i style="background:{c}"></i>' for c in ["#B3267F", "#F5C230", "#1FA39A", "#E8702A"] * 2) + "</div>"
+    st.markdown(html, unsafe_allow_html=True)
+
+
+with dash:
+    try:
+        render_dashboard()
+    except Exception as e:  # noqa - the summary is a bonus, never block the app
+        print(f"Dashboard could not be drawn: {e}")
